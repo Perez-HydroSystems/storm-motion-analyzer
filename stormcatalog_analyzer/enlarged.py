@@ -569,12 +569,20 @@ def _footprint_cells(mask: np.ndarray, lat, lon, res: float) -> np.ndarray:
 
 def analyze_event(ev: CatalogEvent, fld: Field, cfg: EnlargedConfig, tile: str = "", with_tile: bool = True,
                   return_footprints: bool = True, labels: Optional[np.ndarray] = None,
-                  tile_result: Optional[tuple] = None, keep_private: bool = False) -> tuple:
+                  tile_result: Optional[tuple] = None, keep_private: bool = False,
+                  source_valid: Optional[np.ndarray] = None) -> tuple:
     """Enlarged-window analysis of one catalog event on ``fld`` (the tile plus margin, containing the tile).
 
     Returns (row dict, footprints DataFrame [time, cells] of the storm's trimmed hours, or None). The row holds the
     event identification, the enlarged-window descriptors (``big_*``), the tile-only V6 descriptors (``tile_*``,
-    the same field cropped to the tile, V6 rule), and the flags; see docs of the main storm table."""
+    the same field cropped to the tile, V6 rule), and the flags; see docs of the main storm table.
+
+    ``source_valid`` (ny, nx; True where the primary source, AORC, has data) is given for a field completed with a
+    second product outside the AORC coverage (``completion.Completion``). The storm is then chosen from the rain of
+    the screening circle inside the coverage, the "tile" analysed hours use the storm rain over the tile inside the
+    coverage, the flags of missing data (``nodata_touch_hours``, ``valid_frac_storm``, ``valid_frac_domain``)
+    report the edge of the primary source, and ``completion_rain_share`` is the share of the storm rain of the
+    analysed hours that comes from the second product."""
     seed_key = f"{tile}/{ev.name}"
     w, s, e, n = ev.tile_bounds
     clon, clat = ev.circle_center
@@ -602,8 +610,17 @@ def analyze_event(ev: CatalogEvent, fld: Field, cfg: EnlargedConfig, tile: str =
     circ[r0:r0 + len(ev.lat), c0:c0 + len(ev.lon)] = ev.circle_on_tile()
     area = pixel_area_km2(fld.lat, fld.lon)
     tile_area = float(area[inside].sum())
+    cover = inside                         # the tile, where the primary source has data
+    if source_valid is not None:
+        sv = np.asarray(source_valid, bool)
+        if sv.shape != rain0.shape[1:]:
+            raise ValueError("source_valid does not match the field grid")
+        circ = circ * sv
+        cover = inside & sv
+        valid = np.broadcast_to(sv, valid.shape)
+        row["valid_frac_domain"] = float(sv.mean())
 
-    if labels is None:                     # labels of the same field and tracker may be passed in (variant reuse)
+    if labels is None:                    # labels of the same field and tracker may be passed in (variant reuse)
         labels = track_field(rain0, cfg, fld.lat, fld.lon)
     row["tracker"], row["jump_rule"] = cfg.tracker, cfg.jump_rule
     row["analysis_hours"], row["core_threshold_mmhr"] = cfg.analysis_hours, cfg.core_threshold_mmhr
@@ -642,7 +659,7 @@ def analyze_event(ev: CatalogEvent, fld: Field, cfg: EnlargedConfig, tile: str =
         if n_big >= cfg.min_duration_hr and len(hours):
             win = hours
             if cfg.analysis_hours == "tile":                       # the hours with most rain of the storm over the tile
-                vol_tile = [float((rain0[t] * area)[(labels[t] == k) & inside].sum()) for t in hours]
+                vol_tile = [float((rain0[t] * area)[(labels[t] == k) & cover].sum()) for t in hours]
                 a, b = select_analysis_window(vol_tile, max_positions=cfg.window_hr)
                 win = hours[a:b]
             elif cfg.analysis_hours == "rate":                     # the hours of largest mean rain rate of the storm
@@ -673,6 +690,10 @@ def analyze_event(ev: CatalogEvent, fld: Field, cfg: EnlargedConfig, tile: str =
                 row["retained"] = True
                 row.update({f"big_{c}": v for c, v in d.items()})
                 row.update(_flags(rain0, valid, labels, k, wh, inside, area, cfg))
+                if source_valid is not None:       # share of the storm rain of the analysed hours from the product
+                    tot = sum(float((rain0[t] * area)[labels[t] == k].sum()) for t in wh)
+                    prod = sum(float((rain0[t] * area)[(labels[t] == k) & ~sv].sum()) for t in wh)
+                    row["completion_rain_share"] = prod / tot if tot > 0 else 0.0
                 row.update(_relevance(tk, wh, d, (w, s, e, n), (clon, clat), circle_total))
                 if cfg.conditions:
                     from .conditions import track_conditions
@@ -713,6 +734,8 @@ def analyze_event(ev: CatalogEvent, fld: Field, cfg: EnlargedConfig, tile: str =
                 row.update(_compare_tile(row, labels, big_k, big_hours, lab_t, kt, twh, rain0, r0, c0, sub, area))
     if keep_private:                       # track ids and tile result, for reuse by analyze_catalog_file_variants
         row["_labels"] = labels
+        if row["retained"]:
+            row["_k"], row["_wh"] = int(big_k), np.asarray(big_hours, int)
     else:
         row.pop("_tile", None)
     return row, fps
@@ -858,47 +881,75 @@ def tile_bounds_with_margin(ev: CatalogEvent, margin: float) -> tuple:
     return w - margin, s - margin, e + margin, n + margin
 
 
-def analyze_catalog_file(path, aorc_dir, cfg: EnlargedConfig, tile: str = "", with_tile: bool = True) -> tuple:
-    """Read one storm file, the AORC field on tile + margin, and analyse it (``analyze_event``)."""
+def event_season(ev: CatalogEvent) -> str:
+    """Season of the event date (from the file name, else the first hour), as in the row of ``analyze_event``."""
+    m = re.search(r"_(\d{8})\.nc$", ev.name)
+    return SEASONS[(pd.Timestamp(m.group(1)) if m else pd.Timestamp(ev.times[0])).month]
+
+
+def tracking_field(ev: CatalogEvent, aorc_dir, margin: float, completion=None) -> tuple:
+    """The tracking field of an event on tile + margin: AORC (clipped to the AORC grid), or AORC completed outside
+    its coverage when ``completion`` (``completion.Completion``) is given and has every hour. Returns
+    (Field, source_valid or None, rain_source)."""
+    bounds = tile_bounds_with_margin(ev, margin)
+    fld = read_aorc_field(aorc_dir, ev.times, *bounds)
+    if completion is None:
+        return fld, None, "AORC"
+    fld, sv = completion.complete(fld, *bounds, event_season(ev))
+    return fld, sv, ("AORC" if sv is None else f"AORC+{completion.name}")
+
+
+def analyze_catalog_file(path, aorc_dir, cfg: EnlargedConfig, tile: str = "", with_tile: bool = True,
+                         completion=None) -> tuple:
+    """Read one storm file, the tracking field on tile + margin (``tracking_field``), and analyse it
+    (``analyze_event``)."""
     ev = read_catalog_event(path)
-    fld = read_aorc_field(aorc_dir, ev.times, *tile_bounds_with_margin(ev, cfg.margin_deg))
-    row, fps = analyze_event(ev, fld, cfg, tile=tile, with_tile=with_tile)
+    fld, sv, src = tracking_field(ev, aorc_dir, cfg.margin_deg, completion)
+    row, fps = analyze_event(ev, fld, cfg, tile=tile, with_tile=with_tile, source_valid=sv)
+    if completion is not None:
+        row["rain_source"] = src
     return row, fps
 
 
-def analyze_catalog_file_variants(path, aorc_dir, cfgs: dict, tile: str = "") -> dict:
-    """Several configurations (same margin) of one event from a single AORC read; the tracking is reused between
-    configurations with the same tracker, and the tile-only V6 columns are computed once (first configuration).
-    Returns {name: (row, footprints)}."""
+def analyze_catalog_file_variants(path, aorc_dir, cfgs: dict, tile: str = "", completion=None,
+                                  with_tile: bool = True) -> dict:
+    """Several configurations (same margin) of one event from a single read of the tracking field; the tracking is
+    reused between configurations with the same tracker, and the tile-only V6 columns are computed once (first
+    configuration). Returns {name: (row, footprints)}."""
     ev = read_catalog_event(path)
     margins = {c.margin_deg for c in cfgs.values()}
     if len(margins) != 1:
         raise ValueError("variants must share the margin")
-    fld = read_aorc_field(aorc_dir, ev.times, *tile_bounds_with_margin(ev, margins.pop()))
+    fld, sv, src = tracking_field(ev, aorc_dir, margins.pop(), completion)
     out, cache, tres = {}, {}, None
     for name, cfg in cfgs.items():
-        row, fps = analyze_event(ev, fld, cfg, tile=tile, labels=cache.get(tracker_key(cfg)), tile_result=tres,
-                                 keep_private=True)
+        row, fps = analyze_event(ev, fld, cfg, tile=tile, with_tile=with_tile, labels=cache.get(tracker_key(cfg)),
+                                 tile_result=tres, keep_private=True, source_valid=sv)
         cache[tracker_key(cfg)] = row.pop("_labels")
         tres = row.pop("_tile", None)      # the tile-only V6 result is computed once and shared
+        row.pop("_k", None), row.pop("_wh", None)
         row["variant"] = name
+        if completion is not None:
+            row["rain_source"] = src
         out[name] = (row, fps)
     return out
 
 
 def _job(args):
-    path, aorc_dir, cfg, tile, with_tile = args
+    path, aorc_dir, cfg, tile, with_tile = args[:5]
+    completion = args[5] if len(args) > 5 else None
     try:
-        return analyze_catalog_file(path, aorc_dir, cfg, tile, with_tile)
+        return analyze_catalog_file(path, aorc_dir, cfg, tile, with_tile, completion)
     except Exception as exc:                                           # noqa: BLE001
         return {"tile": tile, "storm_event": Path(path).name, "error": f"{type(exc).__name__}: {exc}"}, None
 
 
 def run_catalog(catalog_dir, aorc_dir, cfg: EnlargedConfig, tile: str, workers: int = 1,
-                with_tile: bool = True, files: Optional[Sequence] = None) -> tuple:
-    """Analyse every storm file of a catalog; returns (events DataFrame, footprints DataFrame)."""
+                with_tile: bool = True, files: Optional[Sequence] = None, completion=None) -> tuple:
+    """Analyse every storm file of a catalog; returns (events DataFrame, footprints DataFrame). ``completion``
+    (``completion.Completion``): track on AORC completed outside its coverage."""
     files = list(files) if files is not None else sorted(Path(catalog_dir).glob("*.nc"), key=storm_number)
-    jobs = [(str(f), str(aorc_dir), cfg, tile, with_tile) for f in files]
+    jobs = [(str(f), str(aorc_dir), cfg, tile, with_tile, completion) for f in files]
     if workers > 1:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(workers) as ex:
