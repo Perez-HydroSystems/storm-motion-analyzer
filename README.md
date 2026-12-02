@@ -84,6 +84,28 @@ motion = E.v6_descriptors(rain, labels, k, run, fld.lat, fld.lon, fld.times, "ha
 
 Tracking the 168 hours takes about 15 seconds on a workstation. For long events, identify the storms from cores (`core_threshold_mmhr`): a system that lasts days joins and releases distant rain bands, and with the whole rain area these bands pull the centroid back and forth. The complete example is [`docs/animations/extract_long_event.py`](docs/animations/extract_long_event.py).
 
+### Rainfall products that end at the coast
+
+![Tropical storm Alex tracked on AORC alone: the rain mass stays over South Florida](docs/animations/edge_aorc.gif)
+
+![The same storm tracked on AORC completed with IMERG: the rain mass crosses the peninsula](docs/animations/edge_aorc_imerg.gif)
+
+*Tropical storm Alex over South Florida, 4 June 2022. Grey: cells where AORC has no data. Black box: the tile of the event. Each run shows its own 12 analysed hours.*
+
+AORC has rain only over land. When much of a storm lies over the ocean, or beyond the border, the tracker sees only the part over land. The rain mass then seems to stay where the data are. In the first animation Alex has a net speed of 1.1 m/s and no preferred direction. In the second, the field is completed with a second gridded product outside the AORC coverage. The same storm crosses the peninsula at 9.9 m/s, and it is coherent.
+
+```python
+from stormcatalog_analyzer import enlarged as E
+from stormcatalog_analyzer.completion import Completion, NpzHourStore
+
+comp = Completion(product=NpzHourStore(imerg_folder, imerg_lat, imerg_lon),      # second product, one file per hour
+                  aorc_lat=lat, aorc_lon=lon, aorc_nodata=nodata,                # AORC grid and its cells without data
+                  qmap=curves, bins=edges)                                       # quantile curve per season
+events, footprints = E.run_catalog("<tile>/StormCatalog", "<AORC folder>", cfg, tile="E9", completion=comp)
+```
+
+The second product is used for the tracking only. It is placed on the AORC lattice by nearest cell, and its rain rates are mapped to the AORC distribution by a quantile curve per season. AORC is kept wherever it has data. The storm of the event is still chosen from the rain inside the AORC coverage. The columns `rain_source` and `completion_rain_share` record what was used, and `valid_frac_storm` keeps reporting the AORC edge. The storm-motion study completes AORC with IMERG V07 Final on 18 coastal and border tiles. A satellite product has its own errors over the ocean, so the completed tracks are the best available estimate there, not a reference. The method is in [`completion.py`](stormcatalog_analyzer/completion.py), and the example in [`docs/animations/extract_edge_example.py`](docs/animations/extract_edge_example.py).
+
 ### How robust is the class of one storm?
 
 The class of a single storm depends on how the storm is tracked: the size of the tracking window, the hours that are analysed, and how the rain area is identified. Shares over many storms are stable across these choices; the label of one storm is less so. Two tools help to check this:

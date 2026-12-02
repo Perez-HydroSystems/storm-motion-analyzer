@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Identification by cores** (`EnlargedConfig.core_threshold_mmhr`, CLI `--core-threshold`). With the robust linking
   presets, the storms are identified from cores of a given rain rate, grown into the rain area. Systems joined only
   by light rain stay separate.
+- **Completion of AORC outside its coverage** (`stormcatalog_analyzer/completion.py`; `completion=` in
+  `run_catalog`, `analyze_catalog_file` and `analyze_catalog_file_variants`; `analyze_event(source_valid=)`). AORC
+  has rain only over land, so a storm that is partly over the ocean or beyond the border is cut where the data end.
+  A `Completion` builds the tracking field from AORC and a second gridded product outside the AORC coverage, mapped
+  to the AORC rain rates by a quantile curve per season. New columns: `rain_source`, `completion_rain_share`.
+- **Animations**: a storm dict accepts `nodata` (cells without data in the main product, shaded in grey) and
+  `nodata_label`. The README has a new example of one storm tracked with and without the completion.
 - **Conditions of the track** (`stormcatalog_analyzer/conditions.py`, `EnlargedConfig.conditions`, CLI
   `--conditions`). Flags for the situations in which the centroid moves for reasons other than the motion of the
   rain: the storm spans or leaves the tracking window, it has two distant pieces, it absorbs another rain area, or

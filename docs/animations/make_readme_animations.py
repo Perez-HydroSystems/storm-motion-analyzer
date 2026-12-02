@@ -8,6 +8,8 @@ storm_motion_classes.gif   four storms at the same scale: one that travels (cohe
                            (stall, turn, meander)
 two_motions.gif            one storm with its two motions: the rain mass and the rain pattern
 long_track.gif             one storm followed for a week in a single run (Hurricane Harvey, 153 hours)
+edge_aorc.gif,             one storm near the coast tracked twice: on AORC alone, and on AORC completed with a
+edge_aorc_imerg.gif        second product outside its coverage (tropical storm Alex, 4 June 2022; ``data_edge``)
 
 The storms are extreme precipitation events of the storm-motion study of the contiguous United States (AORC hourly
 precipitation), tracked on the tile enlarged by 15 degrees with the linking preset ``partition_keepsplit``; the 12 hours
@@ -18,7 +20,8 @@ shown are the hours with most storm rainfall over the tile (``analysis_hours="ti
     A7_111   8 August 2020       tracking in three steps (convective system, northern Plains)
 The rain-pattern velocities of the second animation are computed here with ``motion.pattern.storm_pattern``. The files
 in ``docs/animations/data`` are made with ``extract_examples.py``, and the one of the long track (``harvey_2017``, tracked
-from 25 August 2017 with storms identified from 2 mm/h cores) with ``extract_long_event.py``.
+from 25 August 2017 with storms identified from 2 mm/h cores) with ``extract_long_event.py``, and the one of the two
+runs of Alex (``edge_E9_387``) with ``extract_edge_example.py``.
 """
 from pathlib import Path
 
@@ -96,7 +99,29 @@ def long_track():
         subtitle="Hourly rainfall, the storm core and the track of its rain mass."))
 
 
+def data_edge():
+    """Tropical storm Alex over South Florida, 4 June 2022, tracked on AORC alone and on AORC completed with IMERG."""
+    z = np.load(HERE / "data" / "edge_E9_387.npz")
+    ny, nx = (int(v) for v in z["grid"])
+    nodata = np.unpackbits(z["nodata"])[:ny * nx].reshape(ny, nx).astype(bool)
+    w, s_, e, n = (float(v) for v in z["tile_bounds"])
+    for arm, name, label, text in (
+            ("aorc", "edge_aorc.gif", "AORC alone", "The rain over the ocean is missing. The rain mass seems to stay over the land."),
+            ("completed", "edge_aorc_imerg.gif", "AORC + IMERG", "With the rain over the ocean, the storm crosses the peninsula.")):
+        shape = tuple(z[f"{arm}_shape"])
+        st = dict(rain=z[f"{arm}_rain16"].astype("float32") / 16, lon=z["lon"], lat=z["lat"], times=z[f"{arm}_time"],
+                  mask=np.unpackbits(z[f"{arm}_mask"])[:int(np.prod(shape))].reshape(shape).astype(bool),
+                  track_lon=z[f"{arm}_track_lon"], track_lat=z[f"{arm}_track_lat"], center=tuple(z["center"]),
+                  tile=(w, e, s_, n), nodata=nodata, nodata_label="No AORC data", label=label,
+                  sublabel=f"net speed {float(z[f'{arm}_net_speed_ms']):.1f} m/s, "
+                           + ("coherent" if bool(z[f"{arm}_coherent"]) else "non-coherent"))
+        print(animate_storm_motion([st], HERE / name, ncols=1, half_width_km=700.0, half_height_km=525.0,
+                                   panel_width_in=7.6, title="Tropical storm Alex over South Florida, 4 June 2022",
+                                   subtitle=text))
+
+
 if __name__ == "__main__":
     tracking_steps()
     main()
     long_track()
+    data_edge()

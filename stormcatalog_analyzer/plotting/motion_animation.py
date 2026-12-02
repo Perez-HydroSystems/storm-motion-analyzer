@@ -20,6 +20,8 @@ A storm is a dict with
     window      (west, east, south, north) of the tracking window (optional; drawn as a dashed rectangle)
     tile        (west, east, south, north) of a reference area (optional; drawn as a solid rectangle)
     circle      (lon, lat, radius in km) of a reference location (optional; drawn as a circle)
+    nodata      (ny, nx) bool, the cells where the main rainfall product has no data (optional; shaded in light grey
+                with their edge as a thin line, under the rain); ``nodata_label`` its name in the legend
     ref_lon,    hourly positions of an independent track at the same hours (optional, NaN where it has none; drawn
     ref_lat     hour by hour in a second colour); ``ref_label`` its name in the legend
 for ``animate_tracking_steps``,
@@ -56,6 +58,7 @@ _GEOD = Geod(ellps="WGS84")
 # roles (light surface): text in ink, rain as one blue ramp, the two motions as two hues
 SURFACE, INK, INK2, RULE, LAND = "#fcfcfb", "#0b0b0b", "#52514e", "#d9d8d2", "#b9b8b1"
 MASS, PATTERN = "#eb6834", "#1baf7a"
+NODATA = "#e9e8e2"                                                      # cells without data in the main product
 RAIN_LEVELS = [0.5, 1, 2, 4, 8, 16, 32]
 RAIN_COLORS = ["#cde2fb", "#9ec5f4", "#6da7ec", "#3987e5", "#256abf", "#184f95", "#0d366b"]
 _HALO = [pe.Stroke(linewidth=4.2, foreground=SURFACE), pe.Normal()]
@@ -114,6 +117,13 @@ def _panel(ax, s: dict, k: int, final: bool, half: tuple, scale_km: float, patte
     ax.set_facecolor(SURFACE)
     for bx, by in s["borders"]:
         ax.plot(bx, by, color=LAND, lw=0.7, zorder=1)
+    if s.get("nodata") is not None:                                     # cells without data in the main product
+        nd = np.asarray(s["nodata"], bool)
+        if nd.any():
+            ax.pcolormesh(s["x"], s["y"], np.where(nd, 1.0, np.nan), cmap=ListedColormap([NODATA]), shading="nearest",
+                          zorder=0.5, rasterized=True)
+            if not nd.all():
+                ax.contour(s["x"], s["y"], nd.astype(float), levels=[0.5], colors=[LAND], linewidths=0.7, zorder=1.5)
     if s.get("window") is not None:                                     # the tracking window
         w, e, so, no = s["window"]
         bx = (np.array([w, e, e, w, w]) - s["lon0"]) * s["kx"]
@@ -247,7 +257,8 @@ def animate_storm_motion(storms, save_path, ncols: int = 2, half_width_km: float
     top, bottom, gap, vgap, side = (1.22 if title else 0.42), 0.78, 0.14, 0.42, 0.15
     W = side * 2 + ncols * pw + (ncols - 1) * gap
     has_ref = any(s.get("ref_lon") is not None for s in S)
-    legend_rows = 2 if W < (9.6 if has_ref else 7.6) else 1               # a narrow figure: the key in two rows,
+    has_nodata = any(s.get("nodata") is not None for s in S)
+    legend_rows = 2 if W < (9.6 if (has_ref or has_nodata) else 7.6) else 1   # a narrow figure: the key in two rows,
     ref_row = 0.30 if (has_ref and legend_rows == 2) else 0.0             # and the reference track on its own line
     bottom += 0.26 * (legend_rows - 1) + ref_row
     H = top + bottom + nrows * ph + (nrows - 1) * vgap
@@ -266,6 +277,9 @@ def animate_storm_motion(storms, save_path, ncols: int = 2, half_width_km: float
     handles = [Line2D([], [], color=MASS, lw=2.2, marker="o", ms=6, mec=SURFACE, label="Track of the rain mass"),
                Line2D([], [], color=INK2, lw=0.9, label="Storm core"),
                Line2D([], [], color=INK, lw=1.5, ls=(0, (4, 3)), label="Net displacement")]
+    if has_nodata:
+        handles.append(matplotlib.patches.Patch(facecolor=NODATA, edgecolor=LAND, linewidth=0.7, label=next(
+            (s["nodata_label"] for s in S if s.get("nodata_label")), "No data in the main product")))
     style = dict(frameon=False, fontsize=9.5, labelcolor=INK, handlelength=2.6, columnspacing=1.8)
     if has_ref:
         ref_label = next((s["ref_label"] for s in S if s.get("ref_label")), "Independent track")
